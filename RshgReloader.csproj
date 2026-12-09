@@ -1,0 +1,49 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<Version>1.1.0</Version>
+		<!-- BepInEx client plugins run on Unity's Mono runtime: netstandard2.1, not net9.0 -->
+		<TargetFramework>netstandard2.1</TargetFramework>
+		<LangVersion>latest</LangVersion>
+		<Nullable>disable</Nullable>
+		<ImplicitUsings>disable</ImplicitUsings>
+		<AssemblyName>RshgReloader</AssemblyName>
+		<RootNamespace>RshgReloader</RootNamespace>
+		<GenerateDocumentationFile>false</GenerateDocumentationFile>
+		<DebugType>none</DebugType>
+	</PropertyGroup>
+
+	<PropertyGroup>
+		<TarkovDir Condition=" '$(TarkovDir)' == '' ">$(MSBuildProjectDirectory)\..\..\SPT 4.1.5</TarkovDir>
+		<ManagedDir>$(TarkovDir)\EscapeFromTarkov_Data\Managed</ManagedDir>
+		<BepInExDir>$(TarkovDir)\BepInEx</BepInExDir>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<Reference Include="0Harmony"><HintPath>$(BepInExDir)\core\0Harmony.dll</HintPath><Private>false</Private></Reference>
+		<Reference Include="BepInEx"><HintPath>$(BepInExDir)\core\BepInEx.dll</HintPath><Private>false</Private></Reference>
+		<Reference Include="Assembly-CSharp"><HintPath>$(ManagedDir)\Assembly-CSharp.dll</HintPath><Private>false</Private></Reference>
+		<Reference Include="AnimationSystem.Types"><HintPath>$(ManagedDir)\AnimationSystem.Types.dll</HintPath><Private>false</Private></Reference>
+		<Reference Include="Comfort"><HintPath>$(ManagedDir)\Comfort.dll</HintPath><Private>false</Private></Reference>
+		<Reference Include="UnityEngine"><HintPath>$(ManagedDir)\UnityEngine.dll</HintPath><Private>false</Private></Reference>
+		<Reference Include="UnityEngine.CoreModule"><HintPath>$(ManagedDir)\UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
+		<Reference Include="UnityEngine.AnimationModule"><HintPath>$(ManagedDir)\UnityEngine.AnimationModule.dll</HintPath><Private>false</Private></Reference>
+	</ItemGroup>
+
+	<!-- Package into a zip: BepInEx/plugins/RshgReloader.dll -->
+	<Target Name="Package" AfterTargets="Build">
+		<PropertyGroup>
+			<PackageStageDir>$(MSBuildProjectDirectory)\obj\package</PackageStageDir>
+			<PackageZip>$(MSBuildProjectDirectory)\$(AssemblyName)-$(Version).zip</PackageZip>
+		</PropertyGroup>
+		<RemoveDir Directories="$(PackageStageDir)" />
+		<MakeDir Directories="$(PackageStageDir)\BepInEx\plugins" />
+		<Copy SourceFiles="$(TargetPath)" DestinationFolder="$(PackageStageDir)\BepInEx\plugins" />
+		<Delete Files="$(PackageZip)" />
+		<ZipDirectory SourceDirectory="$(PackageStageDir)" DestinationFile="$(PackageZip)" Overwrite="true" />
+	</Target>
+
+	<!-- Remove the obj and dist folders once the build has packaged -->
+	<Target Name="CleanOutputFolders" AfterTargets="Package">
+		<RemoveDir Directories="$(MSBuildProjectDirectory)\obj;$(MSBuildProjectDirectory)\dist" ContinueOnError="true" />
+	</Target>
+</Project>
