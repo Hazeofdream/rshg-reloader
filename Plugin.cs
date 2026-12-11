@@ -30,7 +30,7 @@ namespace RshgReloader
     /// (holster off-screen, then deploy "a fresh one") and then call the operation's own
     /// FastForward(), which runs exactly the steps the missing animation events would have run.
     /// </summary>
-    [BepInPlugin("com.haze.rshgreloader", "RShG Reloader", "1.0.0")]
+    [BepInPlugin("com.haze.rshgreloader", "RShG Reloader", "1.0.1")]
     public class Plugin : BaseUnityPlugin
     {
         public enum EReloadAnimation
