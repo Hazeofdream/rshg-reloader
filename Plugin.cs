@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using BepInEx;
 using BepInEx.Configuration;
@@ -11,10 +12,6 @@ using UnityEngine;
 using FirearmController = EFT.Player.FirearmController;
 using IdleOperation = EFT.Player.FirearmController.Idling;
 using SingleBarrelReloadOperation = EFT.Player.FirearmController.ReloadSingleBarrelOperation;
-
-// Built against SPT 4.1.x's remapped Assembly-CSharp. SPT renames game types between releases
-// (4.0.x had e.g. GClass2037 / SingleBarrelReloadOperationClass), so always compile against the
-// install you actually play: a mismatch shows up as TypeLoadException when the plugin loads.
 
 namespace RshgReloader
 {
@@ -33,7 +30,7 @@ namespace RshgReloader
     /// (holster off-screen, then deploy "a fresh one") and then call the operation's own
     /// FastForward(), which runs exactly the steps the missing animation events would have run.
     /// </summary>
-    [BepInPlugin("haze.rshgreloader", "RShG Reloader", "1.1.0")]
+    [BepInPlugin("com.haze.rshgreloader", "RShG Reloader", "1.0.0")]
     public class Plugin : BaseUnityPlugin
     {
         public enum EReloadAnimation
@@ -47,9 +44,7 @@ namespace RshgReloader
         }
 
         /// <summary>Total reload duration, in seconds.</summary>
-        private const float ReloadTime = 2.5f;
-        /// <summary>Point within the reload where the launcher starts coming back up.</summary>
-        private const float SwapTime = 1.2f;
+        private const float ReloadTime = 4f;
         /// <summary>Seconds after a reload finishes before the launcher can be fired.</summary>
         private const float PostReloadFireDelay = 0.2f;
 
@@ -134,6 +129,27 @@ namespace RshgReloader
             var handsAnimator = animate ? animator.Animator : null;
             var originalSpeed = handsAnimator?.speed ?? 1f;
 
+            var reloadEnd = Time.time + ReloadTime;
+            var lengthsKey = $"{op.Weapon.TemplateId}:{mode}";
+            NaturalClipLengths.TryGetValue(lengthsKey, out var known);
+
+            // "Out" = holster (or lower), "In" = draw (or raise).
+            var outClip = new ClipPhase();
+            var inClip = new ClipPhase();
+
+            // The reload time is split between the two clips in proportion to their natural lengths,
+            // so both end up playing at the same speed. Until a clip has been measured, fall back to
+            // what earlier reloads measured, and with no information at all assume they're equal.
+            outClip.Deadline = () =>
+            {
+                var outLength = outClip.NaturalLength > 0f ? outClip.NaturalLength : known.Out;
+                var inLength = known.In > 0f ? known.In : outLength;
+                var outShare = outLength > 0f ? outLength / (outLength + inLength) : 0.5f;
+                return reloadEnd - ReloadTime * (1f - outShare);
+            };
+            outClip.StopWhenClipEnds = true;
+            inClip.Deadline = () => reloadEnd;
+
             try
             {
                 if (animate && mode == EReloadAnimation.Holster)
@@ -147,7 +163,7 @@ namespace RshgReloader
                     animator.SetInventory(true);
                 }
 
-                yield return FitAnimationToTime(handsAnimator, originalSpeed, SwapTime, op, fc, runId);
+                yield return PlayClipPhase(handsAnimator, originalSpeed, outClip, op, fc, runId);
                 if (!IsStillReloading(op, fc, runId))
                     yield break;
 
@@ -157,11 +173,18 @@ namespace RshgReloader
                 else if (animate)
                     animator.SetInventory(fc.InventoryOpened);
 
-                yield return FitAnimationToTime(handsAnimator, originalSpeed, ReloadTime - SwapTime, op, fc, runId);
+                yield return PlayClipPhase(handsAnimator, originalSpeed, inClip, op, fc, runId);
 
                 // If the game already finished/cancelled this reload (e.g. weapon swap), it handled cleanup.
                 if (!IsStillReloading(op, fc, runId))
                     yield break;
+
+                // Remember the measured lengths so the next reload splits the time exactly.
+                NaturalClipLengths[lengthsKey] = new ClipLengths
+                {
+                    Out = outClip.NaturalLength > 0f ? outClip.NaturalLength : known.Out,
+                    In = inClip.NaturalLength > 0f ? inClip.NaturalLength : known.In
+                };
 
                 FireBlockedUntil.GetOrCreateValue(fc).Value = Time.time + PostReloadFireDelay;
                 FinishReload(op, fc);
@@ -177,32 +200,49 @@ namespace RshgReloader
         /// <summary>Hands animator layer that holds the weapon states (the game checks IDLE on this layer too).</summary>
         private const int HandsLayer = 1;
 
+        /// <summary>Natural (speed 1) clip lengths in seconds, as measured during earlier reloads.</summary>
+        private struct ClipLengths
+        {
+            public float Out;
+            public float In;
+        }
+
+        /// <summary>Measured clip lengths per weapon template and animation mode.</summary>
+        private static readonly Dictionary<string, ClipLengths> NaturalClipLengths = new Dictionary<string, ClipLengths>();
+
+        /// <summary>One half of the reload animation: its deadline and what was learned while playing it.</summary>
+        private sealed class ClipPhase
+        {
+            /// <summary>Time.time by which the clip should finish; re-evaluated every frame.</summary>
+            public Func<float> Deadline;
+            /// <summary>End the phase as soon as the clip finishes instead of waiting for the deadline.</summary>
+            public bool StopWhenClipEnds;
+            /// <summary>Measured natural length of the clip in seconds, or 0 if not measured yet.</summary>
+            public float NaturalLength;
+        }
+
         /// <summary>
-        /// Waits <paramref name="duration"/> seconds while scaling the hands animator's speed so the clip
-        /// that just started (holster/draw, or lower/raise) finishes exactly at the end of that time.
-        /// Clip lengths aren't known up front, so this measures how fast the clip is actually progressing
-        /// each frame and corrects the speed toward the rate needed to end on time.
+        /// Plays one phase while scaling the hands animator's speed so the clip that just started
+        /// finishes at the phase's deadline. Clip lengths aren't known up front, so each frame this
+        /// measures how fast the clip actually progresses, derives its natural length from that, and
+        /// corrects the speed toward the rate needed to end on time.
         /// </summary>
-        private static IEnumerator FitAnimationToTime(IAnimator handsAnimator, float originalSpeed, float duration,
+        private static IEnumerator PlayClipPhase(IAnimator handsAnimator, float originalSpeed, ClipPhase phase,
             SingleBarrelReloadOperation op, FirearmController fc, int runId)
         {
-            var end = Time.time + duration;
-            if (handsAnimator == null)
-            {
-                yield return new WaitForSeconds(duration);
-                yield break;
-            }
-
             var multiplier = 1f;
             var lastStateHash = 0;
             var lastProgress = -1f;
             var lastTime = 0f;
+            var clipSeen = false;
 
-            while (Time.time < end)
+            while (Time.time < phase.Deadline())
             {
                 yield return null;
                 if (!IsStillReloading(op, fc, runId))
                     yield break;
+                if (handsAnimator == null)
+                    continue;
 
                 // While blending into the new state, track the state being blended to.
                 var state = handsAnimator.IsInTransition(HandsLayer)
@@ -214,14 +254,24 @@ namespace RshgReloader
 
                 if (state.loop || progress >= 1f)
                 {
-                    // Looping pose (e.g. hidden/idle) or clip already done: nothing to fit, play normally.
+                    // Looping pose (idle/hidden) or clip done. Once our clip has played out, move on.
+                    if (clipSeen && phase.StopWhenClipEnds)
+                        break;
                     multiplier = 1f;
                     handsAnimator.speed = originalSpeed;
                 }
                 else if (state.fullPathHash == lastStateHash && progress > lastProgress && now > lastTime)
                 {
+                    clipSeen = true;
                     var actualRate = (progress - lastProgress) / (now - lastTime);
-                    var neededRate = (1f - progress) / Mathf.Max(end - now, 0.05f);
+
+                    // At speed multiplier m the clip advances m / naturalLength per second.
+                    var sample = multiplier / actualRate;
+                    phase.NaturalLength = phase.NaturalLength > 0f
+                        ? Mathf.Lerp(phase.NaturalLength, sample, 0.2f)
+                        : sample;
+
+                    var neededRate = (1f - progress) / Mathf.Max(phase.Deadline() - now, 0.05f);
                     // Smoothed correction; clamped so a noisy frame can't produce absurd speeds.
                     var target = Mathf.Clamp(multiplier * neededRate / actualRate, 0.25f, 4f);
                     multiplier = Mathf.Lerp(multiplier, target, 0.5f);
@@ -233,7 +283,8 @@ namespace RshgReloader
                 lastTime = now;
             }
 
-            handsAnimator.speed = originalSpeed;
+            if (handsAnimator != null)
+                handsAnimator.speed = originalSpeed;
         }
 
         /// <summary>The visual "round appears in weapon" step that the reload animation would normally trigger.</summary>
