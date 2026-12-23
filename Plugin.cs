@@ -1,13 +1,16 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Runtime.CompilerServices;
+using System.Reflection;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
-using EFT;
+using BepInEx.Unity.IL2CPP;
 using EFT.InventoryLogic;
 using HarmonyLib;
+using Il2CppInterop.Runtime.InteropTypes;
+using SPTushonka.Reflection.Il2Cpp;
+using SPTushonka.Reflection.Patching;
 using UnityEngine;
 using FirearmController = EFT.Player.FirearmController;
 using IdleOperation = EFT.Player.FirearmController.Idling;
@@ -29,9 +32,14 @@ namespace RshgReloader
     /// The fix: when that operation starts on a rocket launcher, play a stand-in animation
     /// (holster off-screen, then deploy "a fresh one") and then call the operation's own
     /// FastForward(), which runs exactly the steps the missing animation events would have run.
+    ///
+    /// SPT 5 runs the game on IL2CPP, so game objects reach this code as interop wrappers: their
+    /// runtime type is checked with TryCast (C#'s is/as only sees the declared type), and they are
+    /// told apart by native pointer (the same object can come wrapped in a different wrapper each time).
     /// </summary>
-    [BepInPlugin("com.haze.rshgreloader", "RShG Reloader", "1.0.1")]
-    public class Plugin : BaseUnityPlugin
+    [BepInPlugin("com.haze.rshgreloader", "RShG Reloader", "2.0.0")]
+    [BepInDependency("com.sptushonka.core", BepInDependency.DependencyFlags.HardDependency)]
+    public class Plugin : BasePlugin
     {
         public enum EReloadAnimation
         {
@@ -48,41 +56,73 @@ namespace RshgReloader
         /// <summary>Seconds after a reload finishes before the launcher can be fired.</summary>
         private const float PostReloadFireDelay = 0.2f;
 
-        internal static ManualLogSource Log;
+        internal static new ManualLogSource Log;
         internal static ConfigEntry<EReloadAnimation> Animation;
 
-        private void Awake()
+        public override void Load()
         {
-            Log = Logger;
+            Log = base.Log;
 
             Animation = Config.Bind("Reload", "Animation", EReloadAnimation.Holster,
                 "Stand-in animation for rocket launcher reloads. If the launcher ever stays invisible after a reload, switch to Lower.");
 
-            new Harmony("haze.rshgreloader").PatchAll(typeof(Plugin).Assembly);
-            Log.LogInfo("RShG Reloader loaded");
+            Enable(new SingleBarrelReloadStartPatch());
+            Enable(new PostReloadFireDelayPatch());
+            ModulePatch.Summarise("RShG Reloader");
         }
 
-        /// <summary>Distinguishes reload runs, because operation objects are pooled and reused.</summary>
-        private static readonly ConditionalWeakTable<SingleBarrelReloadOperation, StrongBox<int>> RunIds =
-            new ConditionalWeakTable<SingleBarrelReloadOperation, StrongBox<int>>();
-
-        [HarmonyPatch(typeof(SingleBarrelReloadOperation), nameof(SingleBarrelReloadOperation.Start))]
-        private static class SingleBarrelReloadStartPatch
+        /// <summary>Enables a patch; one that cannot be applied is logged (by ModulePatch) and the rest still go on.</summary>
+        private static void Enable(ModulePatch patch)
         {
-            [HarmonyPostfix]
+            try
+            {
+                patch.Enable();
+            }
+            catch (Exception)
+            {
+                // ModulePatch has logged the reason and counts it in Summarise.
+            }
+        }
+
+        /// <summary>The object as a T, judged by its runtime type in the game, or null when it is not one.</summary>
+        private static T As<T>(Il2CppObjectBase value) where T : Il2CppObjectBase
+        {
+            return value != null && value.Pointer != IntPtr.Zero ? value.TryCast<T>() : null;
+        }
+
+        /// <summary>Whether two wrappers stand for the same game object.</summary>
+        private static bool SameObject(Il2CppObjectBase a, Il2CppObjectBase b)
+        {
+            return a != null && b != null && a.Pointer != IntPtr.Zero && a.Pointer == b.Pointer;
+        }
+
+        /// <summary>
+        /// The run currently owning each reload operation, by the operation's native pointer. Operation objects are
+        /// pooled and reused, so an older run's coroutine must notice that a newer run has taken its operation over.
+        /// </summary>
+        private static readonly Dictionary<IntPtr, int> RunIds = new Dictionary<IntPtr, int>();
+        private static int _lastRunId;
+
+        private sealed class SingleBarrelReloadStartPatch : ModulePatch
+        {
+            protected override MethodBase GetTargetMethod() =>
+                AccessTools.DeclaredMethod(typeof(SingleBarrelReloadOperation), nameof(SingleBarrelReloadOperation.Start));
+
+            [PatchPostfix]
             private static void Postfix(SingleBarrelReloadOperation __instance)
             {
                 try
                 {
-                    if (!(__instance.Weapon is RocketLauncher))
+                    if (As<RocketLauncher>(__instance.Weapon) == null)
                         return;
 
                     var fc = __instance.Controller;
                     if (fc == null)
                         return;
 
-                    var runId = ++RunIds.GetOrCreateValue(__instance).Value;
-                    fc.StartCoroutine(ReloadRoutine(__instance, fc, runId));
+                    var runId = ++_lastRunId;
+                    RunIds[__instance.Pointer] = runId;
+                    fc.StartCoroutine(ReloadRoutine(__instance, fc, runId).ToIl2Cpp());
                 }
                 catch (Exception e)
                 {
@@ -91,24 +131,29 @@ namespace RshgReloader
             }
         }
 
-        /// <summary>Time.time until which each controller's trigger is held back after a reload.</summary>
-        private static readonly ConditionalWeakTable<FirearmController, StrongBox<float>> FireBlockedUntil =
-            new ConditionalWeakTable<FirearmController, StrongBox<float>>();
+        /// <summary>Time.time until which each controller's trigger is held back after a reload, by its native pointer.</summary>
+        private static readonly Dictionary<IntPtr, float> FireBlockedUntil = new Dictionary<IntPtr, float>();
 
         /// <summary>Ignores trigger presses on a rocket launcher until the post-reload delay has passed.</summary>
-        [HarmonyPatch(typeof(IdleOperation), nameof(IdleOperation.SetTriggerPressed))]
-        private static class PostReloadFireDelayPatch
+        private sealed class PostReloadFireDelayPatch : ModulePatch
         {
-            [HarmonyPrefix]
+            protected override MethodBase GetTargetMethod() =>
+                AccessTools.DeclaredMethod(typeof(IdleOperation), nameof(IdleOperation.SetTriggerPressed));
+
+            [PatchPrefix]
             private static bool Prefix(IdleOperation __instance, bool pressed)
             {
-                if (!pressed || !(__instance.Weapon is RocketLauncher))
+                if (!pressed || FireBlockedUntil.Count == 0 || As<RocketLauncher>(__instance.Weapon) == null)
                     return true;
 
                 var fc = __instance.Controller;
-                return fc == null
-                    || !FireBlockedUntil.TryGetValue(fc, out var until)
-                    || Time.time >= until.Value;
+                if (fc == null || !FireBlockedUntil.TryGetValue(fc.Pointer, out var until))
+                    return true;
+                if (Time.time < until)
+                    return false;
+
+                FireBlockedUntil.Remove(fc.Pointer);
+                return true;
             }
         }
 
@@ -116,8 +161,8 @@ namespace RshgReloader
         private static bool IsStillReloading(SingleBarrelReloadOperation op, FirearmController fc, int runId)
         {
             return fc != null
-                && ReferenceEquals(fc.CurrentOperation, op)
-                && RunIds.TryGetValue(op, out var box) && box.Value == runId;
+                && SameObject(fc.CurrentOperation, op)
+                && RunIds.TryGetValue(op.Pointer, out var current) && current == runId;
         }
 
         private static IEnumerator ReloadRoutine(SingleBarrelReloadOperation op, FirearmController fc, int runId)
@@ -186,14 +231,32 @@ namespace RshgReloader
                     In = inClip.NaturalLength > 0f ? inClip.NaturalLength : known.In
                 };
 
-                FireBlockedUntil.GetOrCreateValue(fc).Value = Time.time + PostReloadFireDelay;
+                FireBlockedUntil[fc.Pointer] = Time.time + PostReloadFireDelay;
                 FinishReload(op, fc);
             }
             finally
             {
+                // This run is over: forget it, unless a newer run already owns the operation.
+                if (RunIds.TryGetValue(op.Pointer, out var current) && current == runId)
+                    RunIds.Remove(op.Pointer);
+
                 // Never leave the hands animator sped up or slowed down, even if the reload was interrupted.
-                if (handsAnimator != null)
-                    handsAnimator.speed = originalSpeed;
+                RestoreSpeed(handsAnimator, originalSpeed);
+            }
+        }
+
+        /// <summary>Sets the hands animator back to its own speed; it may already be gone if the hands were swapped.</summary>
+        private static void RestoreSpeed(IAnimator handsAnimator, float originalSpeed)
+        {
+            if (handsAnimator == null)
+                return;
+            try
+            {
+                handsAnimator.speed = originalSpeed;
+            }
+            catch (Exception e)
+            {
+                Log.LogWarning($"Could not restore the hands animator speed: {e.Message}");
             }
         }
 
@@ -314,8 +377,7 @@ namespace RshgReloader
 
                 // The animator's idle-start event normally follows a reload; it resets the body
                 // reload pose and the controller's internal "busy" flags. Raise it ourselves.
-                if (fc.CurrentOperation is IdleOperation idle)
-                    idle.OnIdleStartEvent();
+                As<IdleOperation>(fc.CurrentOperation)?.OnIdleStartEvent();
             }
             catch (Exception e)
             {

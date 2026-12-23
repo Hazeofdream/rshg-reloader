@@ -1,32 +1,55 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
+	<!--
+		SPT 5.0 client plugin: the game is IL2CPP and runs BepInEx 6 (BepInEx.Unity.IL2CPP) on .NET 10.
+		Game and engine types come from the Il2CppInterop assemblies in BepInEx\interop, which BepInEx
+		regenerates whenever the game updates: rebuild against the new ones after a game patch.
+
+		Override the install location with: dotnet build -p:SPTPath="D:\Some\SPT"
+	-->
 	<PropertyGroup>
-		<Version>1.1.0</Version>
-		<!-- BepInEx client plugins run on Unity's Mono runtime: netstandard2.1, not net9.0 -->
-		<TargetFramework>netstandard2.1</TargetFramework>
+		<Version>2.0.0</Version>
+		<TargetFramework>net10.0</TargetFramework>
 		<LangVersion>latest</LangVersion>
 		<Nullable>disable</Nullable>
 		<ImplicitUsings>disable</ImplicitUsings>
 		<AssemblyName>RshgReloader</AssemblyName>
 		<RootNamespace>RshgReloader</RootNamespace>
 		<GenerateDocumentationFile>false</GenerateDocumentationFile>
+		<GenerateDependencyFile>false</GenerateDependencyFile>
+		<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
 		<DebugType>none</DebugType>
+		<!-- Always AnyCPU: the game is 64-bit. -->
+		<PlatformTarget>AnyCPU</PlatformTarget>
 	</PropertyGroup>
 
 	<PropertyGroup>
-		<TarkovDir Condition=" '$(TarkovDir)' == '' ">$(MSBuildProjectDirectory)\..\..\SPT 4.1.5</TarkovDir>
-		<ManagedDir>$(TarkovDir)\EscapeFromTarkov_Data\Managed</ManagedDir>
-		<BepInExDir>$(TarkovDir)\BepInEx</BepInExDir>
+		<SPTPath Condition=" '$(SPTPath)' == '' ">$(MSBuildProjectDirectory)\..\..\SPT 5</SPTPath>
+		<InteropDir>$(SPTPath)\BepInEx\interop</InteropDir>
+		<BepInExCore>$(SPTPath)\BepInEx\core</BepInExCore>
+		<SptPlugins>$(SPTPath)\BepInEx\plugins\sptushonka</SptPlugins>
+		<!-- SPTushonka's IL2CPP analyzer, from the NuGet cache; used when present. -->
+		<Il2CppAnalyzerDir Condition=" '$(Il2CppAnalyzerDir)' == '' ">$(NuGetPackageRoot)sptushonka.analyzers.il2cpp\1.3.5.1-48982.7\analyzers\dotnet\cs</Il2CppAnalyzerDir>
 	</PropertyGroup>
 
 	<ItemGroup>
-		<Reference Include="0Harmony"><HintPath>$(BepInExDir)\core\0Harmony.dll</HintPath><Private>false</Private></Reference>
-		<Reference Include="BepInEx"><HintPath>$(BepInExDir)\core\BepInEx.dll</HintPath><Private>false</Private></Reference>
-		<Reference Include="Assembly-CSharp"><HintPath>$(ManagedDir)\Assembly-CSharp.dll</HintPath><Private>false</Private></Reference>
-		<Reference Include="AnimationSystem.Types"><HintPath>$(ManagedDir)\AnimationSystem.Types.dll</HintPath><Private>false</Private></Reference>
-		<Reference Include="Comfort"><HintPath>$(ManagedDir)\Comfort.dll</HintPath><Private>false</Private></Reference>
-		<Reference Include="UnityEngine"><HintPath>$(ManagedDir)\UnityEngine.dll</HintPath><Private>false</Private></Reference>
-		<Reference Include="UnityEngine.CoreModule"><HintPath>$(ManagedDir)\UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
-		<Reference Include="UnityEngine.AnimationModule"><HintPath>$(ManagedDir)\UnityEngine.AnimationModule.dll</HintPath><Private>false</Private></Reference>
+		<!-- BepInEx 6 / Harmony / Il2CppInterop runtime -->
+		<Reference Include="$(BepInExCore)\BepInEx.Core.dll" Private="false" />
+		<Reference Include="$(BepInExCore)\BepInEx.Unity.IL2CPP.dll" Private="false" />
+		<Reference Include="$(BepInExCore)\BepInEx.Unity.Common.dll" Private="false" />
+		<Reference Include="$(BepInExCore)\0Harmony.dll" Private="false" />
+		<Reference Include="$(BepInExCore)\Il2CppInterop.Runtime.dll" Private="false" />
+		<Reference Include="$(BepInExCore)\Il2CppInterop.Common.dll" Private="false" />
+
+		<!-- SPT client: ModulePatch and the IL2CPP helpers -->
+		<Reference Include="$(SptPlugins)\SPTushonka.Reflection.dll" Private="false" />
+
+		<!-- Game and engine (Il2CppInterop). Game types inherit across many interop assemblies,
+		     so reference them all, compile-only. -->
+		<Reference Include="$(InteropDir)\*.dll" Private="false" />
+	</ItemGroup>
+
+	<ItemGroup Condition="Exists('$(Il2CppAnalyzerDir)')">
+		<Analyzer Include="$(Il2CppAnalyzerDir)\*.dll" />
 	</ItemGroup>
 
 	<!-- Package into a zip: BepInEx/plugins/RshgReloader.dll -->
